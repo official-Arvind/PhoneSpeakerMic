@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://official-arvind.github.io/PhoneSpeakerMic/sitemap.xml
