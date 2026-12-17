@@ -9,7 +9,7 @@ import pyaudiowpatch as pyaudio
 import numpy as np
 
 # ─── Audio Config ─────────────────────────────────────────────────────────────
-CHUNK       = 256        # ~5.8ms per buffer at 44100 Hz  (was 2048 = 46ms)
+CHUNK       = 256        # ~5.3ms per buffer at 48000 Hz  (was 2048 = 46ms)
 FORMAT      = pyaudio.paInt16
 CHANNELS    = 1
 RATE        = 48000      # 48kHz — native rate on most modern hardware (no resampling)
@@ -34,7 +34,7 @@ def get_local_ip():
         ip = s.getsockname()[0]
         s.close()
         return ip
-    except:
+    except Exception:
         return "Unable to determine"
 
 def setup_adb_reverse():
@@ -72,15 +72,21 @@ _pycaw_available = False
 
 try:
     from ctypes import cast, POINTER
+    import comtypes
     from comtypes import CLSCTX_ALL
     from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
     _pycaw_available = True
 except ImportError:
-    pass
+    comtypes = None
 
 def _get_speaker_volume_control():
     try:
-        devices  = AudioUtilities.GetSpeakers()
+        if comtypes is not None:
+            try:
+                comtypes.CoInitialize()
+            except Exception:
+                pass
+        devices   = AudioUtilities.GetSpeakers()
         interface = devices.Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None)
         return cast(interface, POINTER(IAudioEndpointVolume))
     except Exception:
@@ -118,9 +124,9 @@ def restore_laptop_speakers():
 class AudioServer:
     """
     Protocol header (1 byte sent by client right after TCP connect):
-      0x01 = MIC only   (phone mic → PC CABLE Input)
+      0x01 = MIC only     (phone mic → PC CABLE Input)
       0x02 = SPEAKER only (PC loopback → phone speaker)
-      0x03 = BOTH (bidirectional)
+      0x03 = BOTH         (bidirectional)
     """
     MODE_MIC     = 0x01
     MODE_SPEAKER = 0x02
@@ -133,17 +139,20 @@ class AudioServer:
         self.is_running = False
         self.mode = self.MODE_BOTH
 
-        self.default_loopback = None
-        self.loopback_rate    = RATE
+        self.default_loopback  = None
+        self.loopback_rate     = RATE
         self.loopback_channels = 1
-        self.cable_output     = None
+        self.cable_output      = None
 
         self._find_devices()
 
     def _find_devices(self):
+        self.default_loopback = None
+        self.cable_output = None
+
         # ── Find default loopback (system audio) ──
         try:
-            wasapi_info     = self.p.get_host_api_info_by_type(pyaudio.paWASAPI)
+            wasapi_info      = self.p.get_host_api_info_by_type(pyaudio.paWASAPI)
             default_speakers = self.p.get_device_info_by_index(wasapi_info["defaultOutputDevice"])
 
             if not default_speakers.get("isLoopbackDevice", False):
@@ -156,7 +165,7 @@ class AudioServer:
 
             if self.default_loopback:
                 self.loopback_rate     = int(self.default_loopback.get("defaultSampleRate", RATE))
-                self.loopback_channels = int(self.default_loopback.get("maxInputChannels", 1))
+                self.loopback_channels = max(1, int(self.default_loopback.get("maxInputChannels", 1)))
         except Exception as e:
             print(f"Warning discovering loopback: {e}")
 
@@ -166,6 +175,41 @@ class AudioServer:
             if dev["maxOutputChannels"] > 0 and "CABLE Input" in dev["name"]:
                 self.cable_output = dev
                 break
+
+    def _open_loopback_stream(self, input_idx, channels, rate, callback_factory):
+        """
+        Open a WASAPI loopback stream with safe fallbacks for drivers that reject
+        small buffer sizes (e.g. 256 samples) or paInt16 with
+        [Errno -9999] Unanticipated host error.
+        """
+        attempts = [
+            (pyaudio.paInt16,   CHUNK, "int16",   f"{CHUNK} samples"),
+            (pyaudio.paInt16,   512,   "int16",   "512 samples"),
+            (pyaudio.paInt16,   1024,  "int16",   "1024 samples"),
+            (pyaudio.paInt16,   0,     "int16",   "auto buffer"),
+            (pyaudio.paFloat32, CHUNK, "float32", f"{CHUNK} samples"),
+            (pyaudio.paFloat32, 1024,  "float32", "1024 samples"),
+            (pyaudio.paFloat32, 0,     "float32", "auto buffer"),
+        ]
+        last_err = None
+        for fmt, fpb, fmt_name, buf_desc in attempts:
+            try:
+                cb = callback_factory(fmt == pyaudio.paFloat32)
+                stream = self.p.open(
+                    format=fmt,
+                    channels=channels,
+                    rate=rate,
+                    input=True,
+                    input_device_index=input_idx,
+                    frames_per_buffer=fpb,
+                    stream_callback=cb,
+                )
+                if fmt != pyaudio.paInt16 or fpb != CHUNK:
+                    print(f"  [OK] Loopback opened with fallback ({fmt_name}, {buf_desc}).")
+                return stream
+            except Exception as e:
+                last_err = e
+        raise last_err
 
     # ──────────────────────────────────────────────────────────────────────────
     def start_server(self):
@@ -229,8 +273,12 @@ class AudioServer:
             print(f"  Mode        : {mode_names.get(self.mode, 'BOTH')}")
             print("  Press Ctrl+C to stop.\n")
 
-            # ── Mute laptop speakers when streaming starts ──
-            mute_laptop_speakers()
+            # Refresh default devices in case Windows output device changed
+            self._find_devices()
+
+            # ── Mute laptop speakers only when streaming PC audio to phone ──
+            if self.mode in (self.MODE_SPEAKER, self.MODE_BOTH):
+                mute_laptop_speakers()
 
             self.is_running = True
             threads = []
@@ -248,6 +296,7 @@ class AudioServer:
             for t in threads:
                 t.join()
 
+            self.stop_client()
             restore_laptop_speakers()
             print("\n  Client disconnected. Waiting for next connection…\n")
 
@@ -305,7 +354,7 @@ class AudioServer:
             if self.is_running:
                 print(f"  [receive] Error: {e}")
         finally:
-            self.stop()
+            self.stop_client()
 
     # ──────────────────────────────────────────────────────────────────────────
     def send_audio(self):
@@ -315,31 +364,46 @@ class AudioServer:
             return
 
         input_idx = self.default_loopback["index"]
+        channels = self.loopback_channels
+        native_rate = self.loopback_rate
         chunk_bytes = CHUNK * 2
+        max_bytes = RATE * 2 * 30 // 1000  # cap at 30 ms to prevent latency drift
         buf = bytearray()
         lock = threading.Lock()
         sock = self.client_socket
 
-        def capture_callback(in_data, frame_count, time_info, status):
-            nonlocal buf
-            data = in_data
-            # Convert stereo → mono (left channel only)
-            if self.loopback_channels == 2:
-                arr  = np.frombuffer(data, dtype=np.int16)
-                data = arr[0::2].tobytes()
-            # Resample if loopback native rate ≠ RATE
-            if self.loopback_rate != RATE:
-                arr    = np.frombuffer(data, dtype=np.int16).astype(np.float32)
-                ratio  = RATE / self.loopback_rate
-                new_len = int(len(arr) * ratio)
-                arr    = np.interp(
-                    np.linspace(0, len(arr), new_len, endpoint=False),
-                    np.arange(len(arr)), arr
-                ).astype(np.int16)
-                data = arr.tobytes()
-            with lock:
-                buf.extend(data)
-            return (None, pyaudio.paContinue)
+        def make_capture_callback(is_float32):
+            def capture_callback(in_data, frame_count, time_info, status):
+                nonlocal buf
+                if is_float32:
+                    arr = np.frombuffer(in_data, dtype=np.float32)
+                    if channels > 1:
+                        arr = arr.reshape(-1, channels).mean(axis=1)
+                    if native_rate != RATE and len(arr) > 0:
+                        new_len = max(1, int(len(arr) * (RATE / native_rate)))
+                        arr = np.interp(
+                            np.linspace(0, len(arr), new_len, endpoint=False),
+                            np.arange(len(arr)), arr
+                        )
+                    data = (np.clip(arr, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes()
+                else:
+                    arr = np.frombuffer(in_data, dtype=np.int16)
+                    if channels > 1:
+                        arr = arr.reshape(-1, channels).mean(axis=1).astype(np.int16)
+                    if native_rate != RATE and len(arr) > 0:
+                        arr_f = arr.astype(np.float32)
+                        new_len = max(1, int(len(arr_f) * (RATE / native_rate)))
+                        arr = np.interp(
+                            np.linspace(0, len(arr_f), new_len, endpoint=False),
+                            np.arange(len(arr_f)), arr_f
+                        ).astype(np.int16)
+                    data = arr.tobytes()
+                with lock:
+                    buf.extend(data)
+                    if len(buf) > max_bytes:
+                        del buf[:len(buf) - max_bytes]
+                return (None, pyaudio.paContinue)
+            return capture_callback
 
         # Sender thread: drains the buffer → socket
         def sender():
@@ -354,19 +418,14 @@ class AudioServer:
                     try:
                         sock.sendall(data)
                     except Exception:
+                        self.is_running = False
                         break
                 else:
-                    time.sleep(0.0001)   # 0.1 ms spin-wait
+                    time.sleep(0.0005)   # 0.5 ms sleep to avoid pegging CPU
 
         try:
-            stream = self.p.open(
-                format=FORMAT,
-                channels=self.loopback_channels,
-                rate=self.loopback_rate,
-                input=True,
-                input_device_index=input_idx,
-                frames_per_buffer=CHUNK,
-                stream_callback=capture_callback,
+            stream = self._open_loopback_stream(
+                input_idx, channels, native_rate, make_capture_callback
             )
             stream.start_stream()
 
@@ -383,21 +442,36 @@ class AudioServer:
             if self.is_running:
                 print(f"  [send] Error: {e}")
         finally:
-            self.stop()
+            self.stop_client()
 
     # ──────────────────────────────────────────────────────────────────────────
-    def stop(self):
+    def stop_client(self):
+        """Close the active phone connection without tearing down the listening server."""
         if not self.is_running:
             return
         self.is_running = False
         print("\n  Shutting down audio stream…")
-        for s in (self.client_socket, self.server_socket):
-            try:
-                if s: s.close()
-            except: pass
+        try:
+            if self.client_socket:
+                self.client_socket.close()
+                self.client_socket = None
+        except Exception:
+            pass
+
+    def shutdown(self):
+        """Full server teardown on exit / Ctrl+C."""
+        self.stop_client()
+        restore_laptop_speakers()
+        try:
+            if self.server_socket:
+                self.server_socket.close()
+                self.server_socket = None
+        except Exception:
+            pass
         try:
             self.p.terminate()
-        except: pass
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":
@@ -406,8 +480,8 @@ if __name__ == "__main__":
     try:
         server.start_server()
     except KeyboardInterrupt:
-        server.stop()
+        server.shutdown()
     except Exception as e:
         print(f"Fatal error: {e}")
-        server.stop()
+        server.shutdown()
         sys.exit(1)
